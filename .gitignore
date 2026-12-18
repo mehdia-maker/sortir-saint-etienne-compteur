@@ -1,0 +1,4 @@
+node_modules/
+.env
+*.key
+*_deploy_key

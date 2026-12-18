@@ -1,0 +1,9 @@
+{
+  "name": "sortir-saint-etienne-compteur",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Compteur de visites (dédoublonnage IP 30 min) pour sortir-saint-etienne.onrender.com",
+  "main": "server.js",
+  "engines": { "node": ">=18" },
+  "scripts": { "start": "node server.js", "test": "node test_logic.js" }
+}
