@@ -1,19 +1,23 @@
-// Mini-service compteur de visites — Sortir à Saint-Étienne.
-// Aucune IP en clair : seul un hash SHA-256 salé est conservé, et seulement 30 min.
-// Persistance : dépôt GitHub privé dédié, via une deploy key fournie en variable d'environnement.
+// Mini-service compteur de visites & propositions privées — Sortir à Saint-Étienne.
+// Aucune IP en clair : seul un hash SHA-256 salé est conservé.
+// Persistance : dépôt GitHub PRIVÉ dédié, via une deploy key fournie en variable d'environnement.
+// Confidentialité : aucune route publique GET ne renvoie jamais les propositions.
 'use strict';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const L = require('./logic');
 
 const PORT = Number(process.env.PORT || 10000);
 const SALT = process.env.IP_HASH_SALT || '';
-const DATA_REPO = process.env.DATA_REPO || '';            // ex. git@github.com:mehdia-maker/sortir-saint-etienne-compteur-data.git
+const DATA_REPO = process.env.DATA_REPO || '';
 const KEY_B64 = process.env.DATA_DEPLOY_KEY_B64 || '';
 const DATA_DIR = process.env.DATA_DIR || '/tmp/compteur-data';
 const STATE_FILE = 'compteur.json';
+const PROP_JSON_FILE = 'propositions.json';
+const PROP_MD_FILE = 'propositions.md';
 const PERSIST = Boolean(DATA_REPO && KEY_B64);
 const ALLOWED = new Set([
   'https://sortir-saint-etienne.onrender.com',
@@ -30,12 +34,13 @@ let state = L.emptyState();
 let ready = false;
 let lastPersistOk = null;
 let gitEnv = process.env;
+const propRate = new Map(); // ipHash -> [timestamps in sec]
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
 
 function git(args, cwd) {
   return new Promise((resolve, reject) => {
-    execFile('git', args, { cwd: cwd || DATA_DIR, env: gitEnv, timeout: 60000 }, (err, stdout, stderr) => {
+    execFile('git', args, { cwd: cwd || DATA_DIR, env: gitEnv, timeout: 60000 }, (err, stdout) => {
       if (err) reject(new Error('git ' + args[0] + ' a échoué (code ' + err.code + ')'));
       else resolve(String(stdout));
     });
@@ -59,7 +64,7 @@ async function setupGit() {
     await git(['clone', '--branch', 'main', DATA_REPO, DATA_DIR], '/tmp');
   }
   await git(['config', 'user.name', 'compteur-visites']);
-  await git(['config', 'user.email', 'compteur-visites@localhost']);
+  await git(['config', 'user.email', 'compteur-visites@users.noreply.github.com']);
 }
 
 function readStateFile() {
@@ -76,8 +81,50 @@ function writeStateFile(s) {
   fs.renameSync(tmp, path.join(DATA_DIR, STATE_FILE));
 }
 
-// Recharge l'état depuis le dépôt (utile si un reset a été poussé pendant que le service tournait,
-// ou après un redéploiement).
+function readPropositionsFile() {
+  const p = path.join(DATA_DIR, PROP_JSON_FILE);
+  if (!fs.existsSync(p)) return [];
+  try {
+    const arr = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return Array.isArray(arr) ? arr : [];
+  } catch (e) { return []; }
+}
+
+function escMd(s) {
+  return String(s || '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '/').trim();
+}
+
+function writePropositionsFiles(list) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmpJ = path.join(DATA_DIR, PROP_JSON_FILE + '.tmp');
+  fs.writeFileSync(tmpJ, JSON.stringify(list, null, 2) + '\n');
+  fs.renameSync(tmpJ, path.join(DATA_DIR, PROP_JSON_FILE));
+
+  const lines = [
+    '# Propositions reçues (Sortir à Saint-Étienne)',
+    '',
+    'Dépôt privé réservé à l’administrateur. Total : **' + list.length + '** proposition(s).',
+    '',
+    '| ID | Date | Profil | Nom | Type / Domaine | Lieu / Adresse | Dates & horaires | Prix / Accès | Public visé | Contact / Lien | Description |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
+  ];
+  for (const it of list.slice().reverse()) {
+    lines.push('| ' + [
+      escMd(it.id), escMd((it.received_at || '').slice(0, 16).replace('T', ' ')),
+      escMd(it.profil), escMd(it.nom), escMd(it.type),
+      escMd([it.lieu, it.adresse].filter(Boolean).join(' — ')),
+      escMd([it.date_mode, it.date_iso, it.heure, it.jours_permanence, it.horaires].filter(Boolean).join(' · ')),
+      escMd([it.prix, it.prix_detail, it.conditions_acces].filter(Boolean).join(' · ')),
+      escMd(Array.isArray(it.public_vise) ? it.public_vise.join(', ') : it.public_vise),
+      escMd([it.contact, it.lien_source].filter(Boolean).join(' · ')),
+      escMd(it.description),
+    ].join(' | ') + ' |');
+  }
+  const tmpM = path.join(DATA_DIR, PROP_MD_FILE + '.tmp');
+  fs.writeFileSync(tmpM, lines.join('\n') + '\n');
+  fs.renameSync(tmpM, path.join(DATA_DIR, PROP_MD_FILE));
+}
+
 async function syncFromRemote() {
   if (!PERSIST) return;
   await git(['fetch', 'origin']);
@@ -92,7 +139,6 @@ async function persist() {
     try {
       await git(['fetch', 'origin']);
       await git(['reset', '--hard', 'origin/main']);
-      // Le service est l'unique écrivain : l'état mémoire fait foi.
       writeStateFile(state);
       await git(['add', STATE_FILE]);
       const status = await git(['status', '--porcelain']);
@@ -110,7 +156,35 @@ async function persist() {
   lastPersistOk = false;
 }
 
-// File d'écriture : toutes les visites sont traitées séquentiellement.
+async function persistProposition(entry) {
+  if (!PERSIST) {
+    const list = readPropositionsFile();
+    list.push(entry);
+    writePropositionsFiles(list);
+    return true;
+  }
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      await git(['fetch', 'origin']);
+      await git(['reset', '--hard', 'origin/main']);
+      const list = readPropositionsFile();
+      list.push(entry);
+      writePropositionsFiles(list);
+      await git(['add', PROP_JSON_FILE, PROP_MD_FILE]);
+      const status = await git(['status', '--porcelain']);
+      if (status.trim()) {
+        await git(['commit', '-m', 'proposition: ' + entry.id + ' (' + entry.profil + ')']);
+      }
+      await git(['push', 'origin', 'HEAD:main']);
+      return true;
+    } catch (e) {
+      log('Persistance proposition tentative ' + attempt + ' : ' + e.message);
+      await new Promise(r => setTimeout(r, 500 * attempt));
+    }
+  }
+  return false;
+}
+
 let queue = Promise.resolve();
 function enqueue(fn) {
   const run = queue.then(fn, fn);
@@ -122,21 +196,43 @@ async function handleVisit(ip) {
   return enqueue(async () => {
     const now = Math.floor(Date.now() / 1000);
     const h = L.hashIp(SALT, ip);
-    const before = JSON.stringify(state);
-    const snapshot = JSON.parse(before);
     const r = L.applyVisit(state, h, now);
     if (r.counted) {
       await persist();
-      if (lastPersistOk === false) {
-        // On garde l'incrément en mémoire ; il sera repoussé à la prochaine écriture réussie.
-        log('Compteur incrémenté en mémoire mais non persisté');
-      }
-    } else {
-      // purge mémoire éventuelle sans écriture
-      void snapshot;
+      if (lastPersistOk === false) log('Compteur incrémenté en mémoire mais non persisté');
     }
     return r;
   });
+}
+
+function cleanStr(v, maxLen) {
+  return String(v == null ? '' : v).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, maxLen);
+}
+
+function readJsonBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', c => {
+      size += c.length;
+      if (size > maxBytes) { req.destroy(); return reject(new Error('too_large')); }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+      catch (e) { reject(new Error('bad_json')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function checkPropRate(ipHash) {
+  const now = Math.floor(Date.now() / 1000);
+  const arr = (propRate.get(ipHash) || []).filter(ts => now - ts < 3600);
+  if (arr.length >= 8) { propRate.set(ipHash, arr); return false; }
+  arr.push(now);
+  propRate.set(ipHash, arr);
+  return true;
 }
 
 function cors(req, res) {
@@ -181,6 +277,67 @@ const server = http.createServer(async (req, res) => {
       return json(res, 500, { error: 'internal' });
     }
   }
+  if (url === '/api/proposer') {
+    if (req.method !== 'POST') {
+      return json(res, 405, { ok: false, erreur: 'Méthode non autorisée.' });
+    }
+    if (!ready) return json(res, 503, { ok: false, erreur: 'Service en cours de démarrage, réessayez dans quelques secondes.' });
+    let body;
+    try {
+      body = await readJsonBody(req, 12288);
+    } catch (e) {
+      return json(res, 400, { ok: false, erreur: e.message === 'too_large' ? 'Formulaire trop volumineux.' : 'Données invalides.' });
+    }
+    // Honeypot anti-bot
+    if (cleanStr(body.website || body.hp, 40)) {
+      return json(res, 200, { ok: true, id: 'PROP-0000' });
+    }
+    const ip = L.clientIp(req.headers, req.socket.remoteAddress);
+    const ipHash = L.hashIp(SALT, ip);
+    if (!checkPropRate(ipHash)) {
+      return json(res, 429, { ok: false, erreur: 'Trop de propositions envoyées récemment. Réessayez plus tard.' });
+    }
+    const profil = body.profil === 'association' ? 'association' : 'particulier';
+    const nom = cleanStr(body.nom || body.Nom, 160);
+    const type = cleanStr(body.type || body.Type || body.domaine, 120);
+    if (nom.length < 2 || type.length < 2) {
+      return json(res, 400, { ok: false, erreur: 'Le nom et la catégorie/domaine sont obligatoires.' });
+    }
+    const pubRaw = Array.isArray(body.public_vise) ? body.public_vise.map(x => cleanStr(x, 60)).filter(Boolean).slice(0, 10) : cleanStr(body.public_vise || body.Public_Vise, 200);
+    const id = 'PROP-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+    const entry = {
+      id,
+      received_at: new Date().toISOString(),
+      profil,
+      nom,
+      type,
+      lieu: cleanStr(body.lieu, 160),
+      adresse: cleanStr(body.adresse || body.Adresse, 220),
+      date_mode: cleanStr(body.date_mode, 40),
+      date_iso: cleanStr(body.date_iso, 32),
+      heure: cleanStr(body.heure, 32),
+      jours_permanence: cleanStr(body.jours_permanence, 160),
+      horaires: cleanStr(body.horaires || body.Horaires, 180),
+      prix: cleanStr(body.prix || body.Prix, 80),
+      prix_detail: cleanStr(body.prix_detail, 120),
+      conditions_acces: cleanStr(body.conditions_acces, 120),
+      public_vise: pubRaw,
+      nb_participants: cleanStr(body.nb_participants || body.Nb_Participants, 80),
+      contact: cleanStr(body.contact, 160),
+      lien_source: cleanStr(body.lien_source || body.Lien_Source, 300),
+      description: cleanStr(body.description || body.Description, 1200),
+      ip_hash_prefix: ipHash.slice(0, 12),
+      statut: 'en_attente',
+    };
+    try {
+      const ok = await enqueue(() => persistProposition(entry));
+      if (!ok) return json(res, 500, { ok: false, erreur: 'Enregistrement impossible pour le moment, réessayez.' });
+      return json(res, 200, { ok: true, id, profil });
+    } catch (e) {
+      log('Erreur proposition : ' + e.message);
+      return json(res, 500, { ok: false, erreur: 'Erreur interne.' });
+    }
+  }
   return json(res, 404, { error: 'not_found' });
 });
 
@@ -195,13 +352,11 @@ const server = http.createServer(async (req, res) => {
     log('État chargé : ' + state.visits + ' visites, ' + Object.keys(state.ips).length + ' empreinte(s) active(s)');
   } catch (e) {
     log('Initialisation persistance échouée : ' + e.message);
-    // On démarre quand même en mémoire pour ne pas casser l'affichage ; healthz signale l'état.
     ready = true;
   }
   server.listen(PORT, '0.0.0.0', () => log('Écoute sur le port ' + PORT));
 })();
 
-// resynchronisation périodique douce (toutes les 10 min) hors écriture, pour refléter un reset externe
 setInterval(() => {
   if (!PERSIST || !ready) return;
   enqueue(async () => { try { await syncFromRemote(); } catch (e) { log('Sync : ' + e.message); } });
