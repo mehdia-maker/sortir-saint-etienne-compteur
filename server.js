@@ -32,9 +32,14 @@ if (!SALT || SALT.length < 16) {
 
 let state = L.emptyState();
 let ready = false;
+let initialLoadOk = !PERSIST;
 let lastPersistOk = null;
 let gitEnv = process.env;
-const propRate = new Map(); // ipHash -> [timestamps in sec]
+const checkPropRate = L.createPropRateLimiter({
+  maxPerIp: L.PROP_MAX_PER_IP_HOUR,
+  maxGlobal: L.PROP_MAX_GLOBAL_HOUR,
+  windowSec: 3600,
+});
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
 
@@ -90,10 +95,6 @@ function readPropositionsFile() {
   } catch (e) { return []; }
 }
 
-function escMd(s) {
-  return String(s || '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '/').trim();
-}
-
 function writePropositionsFiles(list) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmpJ = path.join(DATA_DIR, PROP_JSON_FILE + '.tmp');
@@ -110,14 +111,14 @@ function writePropositionsFiles(list) {
   ];
   for (const it of list.slice().reverse()) {
     lines.push('| ' + [
-      escMd(it.id), escMd((it.received_at || '').slice(0, 16).replace('T', ' ')),
-      escMd(it.profil), escMd(it.nom), escMd(it.type),
-      escMd([it.lieu, it.adresse].filter(Boolean).join(' — ')),
-      escMd([it.date_mode, it.date_iso, it.heure, it.jours_permanence, it.horaires].filter(Boolean).join(' · ')),
-      escMd([it.prix, it.prix_detail, it.conditions_acces].filter(Boolean).join(' · ')),
-      escMd(Array.isArray(it.public_vise) ? it.public_vise.join(', ') : it.public_vise),
-      escMd([it.contact, it.lien_source].filter(Boolean).join(' · ')),
-      escMd(it.description),
+      L.escMd(it.id), L.escMd((it.received_at || '').slice(0, 16).replace('T', ' ')),
+      L.escMd(it.profil), L.escMd(it.nom), L.escMd(it.type),
+      L.escMd([it.lieu, it.adresse].filter(Boolean).join(' — ')),
+      L.escMd([it.date_mode, it.date_iso, it.heure, it.jours_permanence, it.horaires].filter(Boolean).join(' · ')),
+      L.escMd([it.prix, it.prix_detail, it.conditions_acces].filter(Boolean).join(' · ')),
+      L.escMd(Array.isArray(it.public_vise) ? it.public_vise.join(', ') : it.public_vise),
+      L.escMd([it.contact, it.lien_source].filter(Boolean).join(' · ')),
+      L.escMd(it.description),
     ].join(' | ') + ' |');
   }
   const tmpM = path.join(DATA_DIR, PROP_MD_FILE + '.tmp');
@@ -126,19 +127,30 @@ function writePropositionsFiles(list) {
 }
 
 async function syncFromRemote() {
-  if (!PERSIST) return;
+  if (!PERSIST || !initialLoadOk) return;
   await git(['fetch', 'origin']);
   await git(['reset', '--hard', 'origin/main']);
   const s = readStateFile();
-  if (s) state = s;
+  if (s) {
+    state = L.mergeState(state, s, Math.floor(Date.now() / 1000));
+  }
 }
 
 async function persist() {
   if (!PERSIST) { writeStateFile(state); lastPersistOk = true; return; }
+  if (!initialLoadOk) {
+    log('Persistance refusée : chargement initial depuis GitHub non confirmé');
+    lastPersistOk = false;
+    return;
+  }
   for (let attempt = 1; attempt <= 4; attempt++) {
     try {
       await git(['fetch', 'origin']);
       await git(['reset', '--hard', 'origin/main']);
+      const remoteState = readStateFile();
+      if (remoteState) {
+        state = L.mergeState(state, remoteState, Math.floor(Date.now() / 1000));
+      }
       writeStateFile(state);
       await git(['add', STATE_FILE]);
       const status = await git(['status', '--porcelain']);
@@ -159,15 +171,18 @@ async function persist() {
 async function persistProposition(entry) {
   if (!PERSIST) {
     const list = readPropositionsFile();
+    if (list.length >= L.PROP_MAX_STORED) return { ok: false, reason: 'capacity' };
     list.push(entry);
     writePropositionsFiles(list);
-    return true;
+    return { ok: true };
   }
+  if (!initialLoadOk) return { ok: false, reason: 'not_ready' };
   for (let attempt = 1; attempt <= 4; attempt++) {
     try {
       await git(['fetch', 'origin']);
       await git(['reset', '--hard', 'origin/main']);
       const list = readPropositionsFile();
+      if (list.length >= L.PROP_MAX_STORED) return { ok: false, reason: 'capacity' };
       list.push(entry);
       writePropositionsFiles(list);
       await git(['add', PROP_JSON_FILE, PROP_MD_FILE]);
@@ -176,13 +191,13 @@ async function persistProposition(entry) {
         await git(['commit', '-m', 'proposition: ' + entry.id + ' (' + entry.profil + ')']);
       }
       await git(['push', 'origin', 'HEAD:main']);
-      return true;
+      return { ok: true };
     } catch (e) {
       log('Persistance proposition tentative ' + attempt + ' : ' + e.message);
       await new Promise(r => setTimeout(r, 500 * attempt));
     }
   }
-  return false;
+  return { ok: false, reason: 'io' };
 }
 
 let queue = Promise.resolve();
@@ -219,20 +234,16 @@ function readJsonBody(req, maxBytes) {
       chunks.push(c);
     });
     req.on('end', () => {
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
-      catch (e) { reject(new Error('bad_json')); }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (!L.isPlainObject(parsed)) return reject(new Error('bad_json'));
+        resolve(parsed);
+      } catch (e) {
+        reject(new Error('bad_json'));
+      }
     });
     req.on('error', reject);
   });
-}
-
-function checkPropRate(ipHash) {
-  const now = Math.floor(Date.now() / 1000);
-  const arr = (propRate.get(ipHash) || []).filter(ts => now - ts < 3600);
-  if (arr.length >= 8) { propRate.set(ipHash, arr); return false; }
-  arr.push(now);
-  propRate.set(ipHash, arr);
-  return true;
 }
 
 function cors(req, res) {
@@ -242,7 +253,7 @@ function cors(req, res) {
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-SE-No-Count');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
 
@@ -261,13 +272,17 @@ const server = http.createServer(async (req, res) => {
   const url = (req.url || '/').split('?')[0];
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   if (url === '/healthz' || url === '/') {
-    return json(res, ready ? 200 : 503, { ok: ready, persistent: PERSIST, last_persist_ok: lastPersistOk });
+    return json(res, ready ? 200 : 503, { ok: ready, persistent: PERSIST, initial_load_ok: initialLoadOk, last_persist_ok: lastPersistOk });
   }
   if (url === '/api/total' && req.method === 'GET') {
+    if (!ready) return json(res, 503, { error: 'starting' });
     return json(res, 200, { visits: state.visits });
   }
   if (url === '/api/visit' && (req.method === 'GET' || req.method === 'POST')) {
     if (!ready) return json(res, 503, { error: 'starting' });
+    if (L.isAutomatedVisit(req.headers)) {
+      return json(res, 200, { visits: state.visits, counted: false });
+    }
     try {
       const ip = L.clientIp(req.headers, req.socket.remoteAddress);
       const r = await handleVisit(ip);
@@ -288,13 +303,17 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       return json(res, 400, { ok: false, erreur: e.message === 'too_large' ? 'Formulaire trop volumineux.' : 'Données invalides.' });
     }
+    if (!L.isPlainObject(body)) {
+      return json(res, 400, { ok: false, erreur: 'Données invalides.' });
+    }
     // Honeypot anti-bot
     if (cleanStr(body.website || body.hp, 40)) {
       return json(res, 200, { ok: true, id: 'PROP-0000' });
     }
     const ip = L.clientIp(req.headers, req.socket.remoteAddress);
     const ipHash = L.hashIp(SALT, ip);
-    if (!checkPropRate(ipHash)) {
+    const rateRes = checkPropRate(ipHash);
+    if (!rateRes.ok) {
       return json(res, 429, { ok: false, erreur: 'Trop de propositions envoyées récemment. Réessayez plus tard.' });
     }
     const profil = body.profil === 'association' ? 'association' : 'particulier';
@@ -302,6 +321,11 @@ const server = http.createServer(async (req, res) => {
     const type = cleanStr(body.type || body.Type || body.domaine, 120);
     if (nom.length < 2 || type.length < 2) {
       return json(res, 400, { ok: false, erreur: 'Le nom et la catégorie/domaine sont obligatoires.' });
+    }
+    const rawLien = body.lien_source !== undefined ? body.lien_source : body.Lien_Source;
+    const lienSource = L.sanitizeHttpUrl(rawLien, 300);
+    if (lienSource === null) {
+      return json(res, 400, { ok: false, erreur: 'Le lien source doit être une URL http:// ou https:// valide.' });
     }
     const pubRaw = Array.isArray(body.public_vise) ? body.public_vise.map(x => cleanStr(x, 60)).filter(Boolean).slice(0, 10) : cleanStr(body.public_vise || body.Public_Vise, 200);
     const id = 'PROP-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
@@ -324,14 +348,19 @@ const server = http.createServer(async (req, res) => {
       public_vise: pubRaw,
       nb_participants: cleanStr(body.nb_participants || body.Nb_Participants, 80),
       contact: cleanStr(body.contact, 160),
-      lien_source: cleanStr(body.lien_source || body.Lien_Source, 300),
+      lien_source: lienSource,
       description: cleanStr(body.description || body.Description, 1200),
       ip_hash_prefix: ipHash.slice(0, 12),
       statut: 'en_attente',
     };
     try {
-      const ok = await enqueue(() => persistProposition(entry));
-      if (!ok) return json(res, 500, { ok: false, erreur: 'Enregistrement impossible pour le moment, réessayez.' });
+      const resSave = await enqueue(() => persistProposition(entry));
+      if (!resSave.ok) {
+        if (resSave.reason === 'capacity') {
+          return json(res, 429, { ok: false, erreur: 'Boîte de propositions temporairement pleine, réessayez plus tard.' });
+        }
+        return json(res, 500, { ok: false, erreur: 'Enregistrement impossible pour le moment, réessayez.' });
+      }
       return json(res, 200, { ok: true, id, profil });
     } catch (e) {
       log('Erreur proposition : ' + e.message);
@@ -341,23 +370,30 @@ const server = http.createServer(async (req, res) => {
   return json(res, 404, { error: 'not_found' });
 });
 
-(async () => {
+async function tryInitialLoad(attempt) {
   try {
     await setupGit();
     if (PERSIST) {
       const s = readStateFile();
-      if (s) state = s;
+      if (!s) throw new Error('compteur.json illisible');
+      state = L.mergeState(state, s, Math.floor(Date.now() / 1000));
     }
+    initialLoadOk = true;
     ready = true;
     log('État chargé : ' + state.visits + ' visites, ' + Object.keys(state.ips).length + ' empreinte(s) active(s)');
   } catch (e) {
-    log('Initialisation persistance échouée : ' + e.message);
-    ready = true;
+    const delayMs = Math.min(60000, 15000 * Math.max(1, attempt));
+    log('Initialisation persistance échouée (tentative ' + attempt + ', nouvel essai dans ' + Math.round(delayMs / 1000) + 's) : ' + e.message);
+    setTimeout(() => { tryInitialLoad(attempt + 1); }, delayMs).unref();
   }
-  server.listen(PORT, '0.0.0.0', () => log('Écoute sur le port ' + PORT));
-})();
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  log('Écoute sur le port ' + PORT);
+  tryInitialLoad(1);
+});
 
 setInterval(() => {
-  if (!PERSIST || !ready) return;
+  if (!PERSIST || !ready || !initialLoadOk) return;
   enqueue(async () => { try { await syncFromRemote(); } catch (e) { log('Sync : ' + e.message); } });
 }, 10 * 60 * 1000).unref();
